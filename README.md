@@ -20,8 +20,9 @@ On first connection, the TV displays a pairing prompt that must be confirmed wit
 
 ## Features
 
-* **Secure & legacy WebSocket transport** — supports encrypted `wss://` (port `3001`) with automatic fallback to `ws://` (port `3000`).
-* **Power & display management** — turn TV on (Wake-on-LAN, custom FHEM/Perl `wakeupCmd`, or SSAP), turn TV off, and toggle only the display panel (`screen on|off`) while audio keeps playing.
+* **Real-time event subscriptions** — subscribes natively to WebOS state streams (volume/mute, foreground app, current channel, power state, and current EPG program) for instant updates and automatic re-subscription after QuickStart+ wake-up.
+* **Secure & legacy WebSocket transport** — supports encrypted `wss://` (port `3001`) with automatic fallback to `ws://` (port `3000`), handshake timeout watchdog, and optional exponential reconnect backoff.
+* **Power, picture & display management** — turn TV on (Wake-on-LAN, custom FHEM/Perl `wakeupCmd`, or SSAP), turn TV off (with `system/power/turnOff` fallback), switch `pictureMode` and `energySaving`, and toggle only the display panel (`screen on|off`) while audio keeps playing.
 * **Audio control** — volume slider (`0-100`), step up/down, proper boolean mute/unmute, and audio output routing (`tv_speaker`, `external_arc`, `external_optical`, `bt_soundbar`, etc.).
 * **Live TV, EPG & inputs** — channel up/down, switch channel by number or cached channel name, optional recurring EPG (`channelGuide`), and external HDMI/AV input detection & switching.
 * **Application & browser control** — launch built-in, dynamically discovered, or raw WebOS app IDs, close apps, and open URLs directly in the TV web browser.
@@ -47,6 +48,10 @@ Syntax: `set <name> <command> [<parameter>]`
 | `on` | — | Powers on the TV via `wakeOnLanMAC`, `wakeupCmd`, or `ssap://system/turnOn`. |
 | `off` | — | Powers off the TV (`ssap://system/turnOff`). |
 | `screen` | `on` \| `off` | Turns only the display panel on or off while keeping the TV and audio active. |
+| `pictureMode` | `<mode>` | Switches the TV picture mode (`vivid`, `standard`, `eco`, `cinema`, `sports`, `game`, `expert1`, `expert2`, `filmMaker`, `aps`). |
+| `energySaving` | `<mode>` | Controls energy-saving level (`off`, `min`, `med`, `max`, `auto`, `screen_off`, `screen_on`). |
+| `showHome` | — | Opens the WebOS Home launcher bar. |
+| `showSettings` | — | Opens the TV system settings menu. |
 
 ### Audio & Sound Output
 
@@ -64,7 +69,8 @@ Syntax: `set <name> <command> [<parameter>]`
 | :--- | :--- | :--- |
 | `channelUp` | — | Switches to the next TV channel. |
 | `channelDown` | — | Switches to the previous TV channel. |
-| `channel` | `<number\|name>` | Switches to a channel by number (e.g. `5`, `2-1`) or by name from the cached channel list. |
+| `channel` | `<number\|name>` | Switches to a channel by number (preferring cached `channelId` when available) or by fuzzy station name. |
+| `station` | `<stationName>` | Switches to a cached TV station by name (case- and whitespace-insensitive). |
 | `input` | `<inputLabel>` | Switches to a discovered external input (e.g. `HDMI_1`, `HDMI_2`). |
 | `3D` | `on` \| `off` | Turns 3D playback mode on or off (on TVs supporting 3D). |
 | `clearInputList` | — | Clears the cached list of external inputs. |
@@ -87,6 +93,8 @@ Syntax: `set <name> <command> [<parameter>]`
 | `stop` | — | Media playback stop command. |
 | `rewind` | — | Media playback rewind command. |
 | `fastForward` | — | Media playback fast-forward command. |
+| `skipForward` | — | Media playback skip-forward command. |
+| `skipBackward` | — | Media playback skip-backward command. |
 | `remoteControl` | `<button>` | Sends a remote button via the pointer input socket (`HOME`, `BACK`, `ENTER`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `MENU`, `EXIT`, `INFO`, `GUIDE`, `LIST`, `PLAY`, `PAUSE`, `STOP`, `REWIND`, `FASTFORWARD`, `RECORD`, `VOLUMEUP`, `VOLUMEDOWN`, `MUTE`, `CHANNELUP`, `CHANNELDOWN`, `POWER`, `DASH`, `ASTERISK`, `CC`, `RED`, `GREEN`, `YELLOW`, `BLUE`, `NETFLIX`, `AMAZON`, `MYAPPS`, `PROGRAM`, `QMENU`, `ASPECT_RATIO`, `SAP`, `AD`, `CLICK`, `0`–`9`). |
 | `sendText` | `<text>` | Inserts text into an active on-screen input field (`com.webos.service.ime/insertText`). |
 | `sendEnterKey` | — | Sends the Enter/Submit key to an active on-screen input field. |
@@ -105,6 +113,8 @@ Syntax: `set <name> <command> [<parameter>]`
 | :--- | :--- | :--- |
 | `getServiceList` | — | Queries available WebOS services and populates `service_*` readings. |
 | `getChannelList` | — | Queries and caches the TV channel list (updates `channelCount`). |
+| `getChannelProgramInfo` | — | Queries EPG program list (current and next show titles, descriptions, ratings, and times). |
+| `getCurrentProgramInfo` | — | Queries lightweight current EPG program details (`getChannelCurrentProgramInfo`). |
 | `getAppList` | — | Queries and caches all installed applications (`listApps`). |
 | `getLaunchPoints` | — | Queries and caches user-launchable applications (`listLaunchPoints`). |
 | `getExternalInputList` | — | Queries connected external input devices. |
@@ -140,6 +150,8 @@ Syntax: `get <name> <command>`
 | `connectTimeout` | number `> 0` and `<= 10` | `0.1` | TCP/SSL socket connect timeout in seconds. |
 | `keepAliveCheckTime` | integer (seconds) | `0` (off) | Monitors incoming TCP socket activity and closes stale connections if no data arrives within the configured time, preventing FHEM freezes. |
 | `autoDiscoverApps` | `0` \| `1` | `1` | Automatically queries `listLaunchPoints` after pairing so all installed TV apps become available in `launchApp`. |
+| `useSubscriptions` | `0` \| `1` | `1` | Enables real-time WebOS event subscriptions (`subscribe`) with automatic re-subscription after QuickStart+ standby wake-up. |
+| `reconnectBackoff` | `0` \| `1` | `0` | Enables exponential reconnect backoff (up to 60s) while the TV is unreachable/off; resets immediately upon successful registration. |
 | `channelGuide` | `0` \| `1` | `0` | Enables periodic TV Guide (EPG) polling (`channelCurrent*` / `channelNext*` readings) while watching Live TV. |
 | `pingPresence` | `0` \| `1` | `0` | Enables non-blocking background `ping` presence checks (creates `presence` reading and closes stale sockets when `absent`). |
 | `wakeOnLanMAC` | MAC address | — | Network MAC address of the TV (e.g. `AA:BB:CC:DD:EE:FF`) used by `set <name> on` to send a UDP Wake-on-LAN magic packet. |
@@ -179,6 +191,11 @@ If the TV responds with `404 no such service or method` to a polled endpoint (fo
   ```text
   set TV rawCommand ssap://settings/getSystemSettings {"category":"picture","keys":["brightness","contrast"]}
   ```
+
+### 8. Real-Time Subscriptions, QuickStart+ Wake-Up & Secure Key Persistence
+* **Push subscriptions (`useSubscriptions`):** Instead of waiting for the next polling cycle, the TV pushes volume, mute, app, channel, power-state, and current EPG updates immediately. When the TV wakes from `Active Standby` / QuickStart+ to `Active`, subscriptions and state are renewed automatically.
+* **Persistent pairing key (`KeyValueFn`):** The negotiated `lgKey` is persisted in both the `lgKey` reading and FHEM's internal `KeyValue` store (`setKeyValue`/`getKeyValue`), migrated automatically on `rename` (`RenameFn`), and cleaned up on `delete` (`DeleteFn`).
+* **Handshake watchdog & backoff:** A 10-second handshake timeout resets stalled connections automatically, and optional `reconnectBackoff` reduces reconnect attempts up to 60s while the TV is off.
 
 ---
 

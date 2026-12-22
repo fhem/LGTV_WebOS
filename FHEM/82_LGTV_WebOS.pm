@@ -60,6 +60,9 @@ sub Initialize {
     $hash->{GetFn}      = \&FHEM::Devices::LGTV::LGTVWebOS::Get;
     $hash->{DefFn}      = \&FHEM::Devices::LGTV::LGTVWebOS::Define;
     $hash->{UndefFn}    = \&FHEM::Devices::LGTV::LGTVWebOS::Undef;
+    $hash->{DeleteFn}   = \&FHEM::Devices::LGTV::LGTVWebOS::Delete;
+    $hash->{RenameFn}   = \&FHEM::Devices::LGTV::LGTVWebOS::Rename;
+    $hash->{NotifyFn}   = \&FHEM::Devices::LGTV::LGTVWebOS::Notify;
     $hash->{ShutdownFn} = \&FHEM::Devices::LGTV::LGTVWebOS::Shutdown;
     $hash->{AttrFn}     = \&FHEM::Devices::LGTV::LGTVWebOS::Attr;
     $hash->{AttrList} =
@@ -74,6 +77,8 @@ sub Initialize {
       . 'port:auto,3001,3000 '
       . 'connectTimeout '
       . 'autoDiscoverApps:0,1 '
+      . 'useSubscriptions:0,1 '
+      . 'reconnectBackoff:0,1 '
       . $readingFnAttributes;
 
     return FHEM::Meta::InitMod( __FILE__, $hash );
@@ -124,6 +129,10 @@ __END__
                 <li><strong>on</strong> - Turns the TV on using Wake-on-LAN (<code>wakeOnLanMAC</code>), custom <code>wakeupCmd</code>, or SSAP powerOn (depending on device model and standby settings)</li>
                 <li><strong>off</strong> - Turns the TV off when an active connection is established</li>
                 <li><strong>screen</strong> on, off - Turns only the TV display panel on or off while keeping the TV and audio active (supports both webOS 5+ and legacy webOS 4.x endpoints automatically)</li>
+                <li><strong>pictureMode</strong> &lt;Mode&gt; - Switches the TV picture mode (e.g. vivid, standard, eco, cinema, sports, game, expert1, expert2, filmMaker, aps)</li>
+                <li><strong>energySaving</strong> &lt;Mode&gt; - Controls the energy-saving mode (off, min, med, max, auto, screen_off, screen_on)</li>
+                <li><strong>showHome</strong> - Opens the WebOS Home launcher bar</li>
+                <li><strong>showSettings</strong> - Opens the TV system settings menu</li>
                 <li><strong>screenMsg</strong> &lt;Text&gt; - Displays a toast message for 3-5s on the TV screen</li>
                 <li><strong>screenAlert</strong> &lt;Text&gt; - Displays an alert dialog with an OK button on the TV screen</li>
                 <li><strong>mute</strong> on, off - Mutes or unmutes the TV audio</li>
@@ -133,7 +142,8 @@ __END__
                 <li><strong>soundOutput</strong> &lt;Output&gt; - Switches the audio output (e.g. tv_speaker, external_arc, external_optical, external_speaker, lineout, headphone, bt_soundbar, wisa_speaker)</li>
                 <li><strong>channelUp</strong> - Switches the channel to the next one</li>
                 <li><strong>channelDown</strong> - Switches the channel to the previous one</li>
-                <li><strong>channel</strong> &lt;Number|Name&gt; - Switches to the specified channel number or cached channel name</li>
+                <li><strong>channel</strong> &lt;Number|Name&gt; - Switches to the specified channel number (resolved via cached channelId if available) or cached channel name</li>
+                <li><strong>station</strong> &lt;Name&gt; - Switches to a cached TV station by name (case- and whitespace-insensitive)</li>
                 <li><strong>launchApp</strong> &lt;Application|AppId&gt; - Launches a built-in, dynamically discovered, or raw WebOS application ID (Note: TV is an application in LG's terms and not an input connection)</li>
                 <li><strong>closeApp</strong> [&lt;Application|AppId&gt;] - Closes the specified application, or the currently active foreground application if omitted</li>
                 <li><strong>openURL</strong> &lt;http(s)://URL&gt; - Opens the specified URL in the TV's web browser</li>
@@ -144,6 +154,8 @@ __END__
                 <li><strong>stop</strong> - Stop command (application-dependent)</li>
                 <li><strong>rewind</strong> - Rewind command (application-dependent)</li>
                 <li><strong>fastForward</strong> - Fast forward command (application-dependent)</li>
+                <li><strong>skipForward</strong> - Skip forward command (application-dependent)</li>
+                <li><strong>skipBackward</strong> - Skip backward command (application-dependent)</li>
                 <li><strong>remoteControl</strong> &lt;Button&gt; - Sends a remote control button via the WebOS pointer input socket (e.g. HOME, BACK, ENTER, UP, DOWN, LEFT, RIGHT, MENU, EXIT, INFO, GUIDE, LIST, PLAY, PAUSE, STOP, RED, GREEN, YELLOW, BLUE, CLICK, 0-9)</li>
                 <li><strong>sendText</strong> &lt;Text&gt; - Inserts text into an active on-screen text input field via WebOS IME</li>
                 <li><strong>sendEnterKey</strong> - Sends the Enter/Submit key to an active on-screen text input field</li>
@@ -152,6 +164,8 @@ __END__
                 <li><strong>clearAppList</strong> - Clears the cached list of dynamically discovered applications</li>
                 <li><strong>getServiceList</strong> - Queries the running services on WebOS</li>
                 <li><strong>getChannelList</strong> - Queries and caches the TV channel list</li>
+                <li><strong>getChannelProgramInfo</strong> - Queries the EPG schedule (current and next program) for the current channel</li>
+                <li><strong>getCurrentProgramInfo</strong> - Queries lightweight current program information (title, description, rating, times)</li>
                 <li><strong>getAppList</strong> - Queries and caches all installed applications</li>
                 <li><strong>getLaunchPoints</strong> - Queries and caches user-launchable applications</li>
                 <li><strong>getExternalInputList</strong> - Queries external input devices</li>
@@ -197,6 +211,10 @@ __END__
             Socket connection timeout in seconds (default: 0.1, maximum: 10).</li>
             <li><strong>autoDiscoverApps</strong><br />
             Automatically queries installed launch points after pairing so dynamically installed apps appear in <code>launchApp</code> (default: 1).</li>
+            <li><strong>useSubscriptions</strong><br />
+            Enables real-time WebOS event subscriptions (audio, foreground app, channel, power state, and current program when <code>channelGuide</code> is active) with automatic re-subscription after QuickStart+ wake-up (default: 1).</li>
+            <li><strong>reconnectBackoff</strong><br />
+            Enables exponential reconnect backoff (up to 60s) when the TV is unreachable/off; resets immediately once connected (default: 0).</li>
             <li><strong>wakeOnLanMAC</strong><br />
             Network MAC address of the LG TV network interface for Wake-on-LAN.</li>
             <li><strong>wakeOnLanBroadcast</strong><br />
@@ -214,15 +232,22 @@ __END__
             <li><strong>channelCount</strong> - Number of cached channels after <code>getChannelList</code></li>
             <li><strong>channelName</strong> - Current TV channel name</li>
             <li><strong>channelMedia</strong> - Broadcast media / tuner type</li>
+            <li><strong>channelCurrentDescription</strong> - Description of current program</li>
             <li><strong>channelCurrentEndTime</strong> - End time of current program</li>
+            <li><strong>channelCurrentRating</strong> - Age/content rating of current program</li>
             <li><strong>channelCurrentStartTime</strong> - Start time of current program</li>
             <li><strong>channelCurrentTitle</strong> - Title of current program</li>
+            <li><strong>channelNextDescription</strong> - Description of next program</li>
             <li><strong>channelNextEndTime</strong> - End time of next program</li>
+            <li><strong>channelNextRating</strong> - Age/content rating of next program</li>
             <li><strong>channelNextStartTime</strong> - Start time of next program</li>
             <li><strong>channelNextTitle</strong> - Title of next program</li>
             <li><strong>country</strong> - Configured country code of the TV</li>
             <li><strong>deviceId</strong> - TV device identifier / MAC address reported by software info</li>
+            <li><strong>deviceOS</strong> - Operating system label from WebOS greeting (e.g. <code>webOS</code>)</li>
+            <li><strong>deviceOSVersion</strong> - Operating system release version from WebOS greeting</li>
             <li><strong>extInput_&lt;Input&gt;</strong> - Connection state of external input (<code>connect_true</code>, <code>connect_false</code>)</li>
+            <li><strong>featuresDvr</strong> - Whether DVR recording feature is reported by the TV (<code>true</code> / <code>false</code>)</li>
             <li><strong>firmwareVersion</strong> - TV firmware version (major.minor)</li>
             <li><strong>input</strong> - Currently active external input</li>
             <li><strong>lastResponse</strong> - Result of the last request (<code>ok</code>, <code>error - &lt;message&gt;</code>)</li>
@@ -231,11 +256,12 @@ __END__
             <li><strong>modelCode</strong> - Internal firmware model code</li>
             <li><strong>modelName</strong> - Commercial TV model name</li>
             <li><strong>mute</strong> - Current mute state (<code>on</code> / <code>off</code>)</li>
-            <li><strong>pairing</strong> - Pairing state (<code>paired</code> / <code>unpaired</code>)</li>
+            <li><strong>pairing</strong> - Pairing state (<code>paired</code> / <code>prompt</code> / <code>unpaired</code>)</li>
             <li><strong>power</strong> - Current power state (<code>on</code> / <code>off</code>)</li>
             <li><strong>powerState</strong> - Detailed WebOS power state (e.g. <code>Active</code>, <code>Screen Off</code>, <code>Active Standby</code>)</li>
             <li><strong>presence</strong> - Ping presence state (<code>present</code> / <code>absent</code>)</li>
             <li><strong>productName</strong> - WebOS platform/product name (e.g. <code>webOSTV 24</code>)</li>
+            <li><strong>programMode</strong> - TV program mode flag reported by system info</li>
             <li><strong>receiverType</strong> - Broadcast receiver type (e.g. <code>DVB</code>)</li>
             <li><strong>screen</strong> - Display panel state (<code>on</code> / <code>off</code>)</li>
             <li><strong>serialNumber</strong> - TV serial number (if reported)</li>
@@ -280,6 +306,10 @@ __END__
                 <li><strong>on</strong> - Schaltet den Fernseher per Wake-on-LAN (<code>wakeOnLanMAC</code>), eigenem <code>wakeupCmd</code> oder SSAP ein (typabh&auml;ngig)</li>
                 <li><strong>off</strong> - Schaltet den Fernseher aus, wenn eine Verbindung aktiv ist</li>
                 <li><strong>screen</strong> on, off - Schaltet nur das Display ein oder aus, w&auml;hrend Ton und TV aktiv bleiben (unterst&uuml;tzt automatisch webOS 5+ sowie &auml;lteres webOS 4.x)</li>
+                <li><strong>pictureMode</strong> &lt;Modus&gt; - Wechselt den Bildmodus des Fernsehers (z.B. vivid, standard, eco, cinema, sports, game, expert1, expert2, filmMaker, aps)</li>
+                <li><strong>energySaving</strong> &lt;Modus&gt; - Steuert den Energiesparmodus (off, min, med, max, auto, screen_off, screen_on)</li>
+                <li><strong>showHome</strong> - &Ouml;ffnet die WebOS Home-Leiste (Launcher)</li>
+                <li><strong>showSettings</strong> - &Ouml;ffnet das Hauptmen&uuml; der Systemeinstellungen</li>
                 <li><strong>screenMsg</strong> &lt;Text&gt; - Zeigt f&uuml;r ca. 3-5s eine Toast-Nachricht auf dem Fernseher an</li>
                 <li><strong>screenAlert</strong> &lt;Text&gt; - Zeigt einen Hinweisdialog mit OK-Schaltfl&auml;che auf dem Fernseher an</li>
                 <li><strong>mute</strong> on, off - Schaltet den Fernseher stumm oder hebt die Stummschaltung auf</li>
@@ -289,7 +319,8 @@ __END__
                 <li><strong>soundOutput</strong> &lt;Ausgang&gt; - Wechselt die Audioausgabe (z.B. tv_speaker, external_arc, external_optical, external_speaker, lineout, headphone, bt_soundbar, wisa_speaker)</li>
                 <li><strong>channelUp</strong> - Schaltet auf den n&auml;chsten Kanal um</li>
                 <li><strong>channelDown</strong> - Schaltet auf den vorherigen Kanal um</li>
-                <li><strong>channel</strong> &lt;Nummer|Name&gt; - Schaltet auf die angegebene Kanalnummer oder einen zwischengespeicherten Kanalnamen um</li>
+                <li><strong>channel</strong> &lt;Nummer|Name&gt; - Schaltet auf die angegebene Kanalnummer (bevorzugt per zwischengespeicherter channelId) oder einen Kanalnamen um</li>
+                <li><strong>station</strong> &lt;Name&gt; - Wechselt zu einem zwischengespeicherten Sender anhand seines Namens (Gro&szlig;-/Kleinschreibung und Leerzeichen werden ignoriert)</li>
                 <li><strong>launchApp</strong> &lt;Anwendung|AppId&gt; - Startet eine vordefinierte, dynamisch erkannte oder direkt angegebene WebOS App-ID (Achtung: TV ist hier eine Anwendung und kein Ger&auml;teeingang)</li>
                 <li><strong>closeApp</strong> [&lt;Anwendung|AppId&gt;] - Schlie&szlig;t die angegebene Anwendung oder ohne Parameter die aktuell aktive Anwendung</li>
                 <li><strong>openURL</strong> &lt;http(s)://URL&gt; - &Ouml;ffnet die angegebene URL im Webbrowser des Fernsehers</li>
@@ -300,6 +331,8 @@ __END__
                 <li><strong>stop</strong> - Stop-Befehl (anwendungsabh&auml;ngig)</li>
                 <li><strong>rewind</strong> - Zur&uuml;ckspulen-Befehl (anwendungsabh&auml;ngig)</li>
                 <li><strong>fastForward</strong> - Schneller-Vorlauf-Befehl (anwendungsabh&auml;ngig)</li>
+                <li><strong>skipForward</strong> - Vorspringen-Befehl (anwendungsabh&auml;ngig)</li>
+                <li><strong>skipBackward</strong> - Zur&uuml;ckspringen-Befehl (anwendungsabh&auml;ngig)</li>
                 <li><strong>remoteControl</strong> &lt;Taste&gt; - Sendet eine Fernbedienungstaste &uuml;ber den WebOS Pointer-Input-Socket (z.B. HOME, BACK, ENTER, UP, DOWN, LEFT, RIGHT, MENU, EXIT, INFO, GUIDE, LIST, PLAY, PAUSE, STOP, RED, GREEN, YELLOW, BLUE, CLICK, 0-9)</li>
                 <li><strong>sendText</strong> &lt;Text&gt; - F&uuml;gt Text in ein aktives Eingabefeld auf dem Fernseher ein (WebOS IME)</li>
                 <li><strong>sendEnterKey</strong> - Sendet die Eingabetaste (Enter) an ein aktives Eingabefeld</li>
@@ -308,6 +341,8 @@ __END__
                 <li><strong>clearAppList</strong> - L&ouml;scht die Liste der dynamisch erkannten Anwendungen</li>
                 <li><strong>getServiceList</strong> - Fragt die laufenden Dienste des Fernsehers ab</li>
                 <li><strong>getChannelList</strong> - Fragt die TV-Senderliste ab und speichert sie zwischen</li>
+                <li><strong>getChannelProgramInfo</strong> - Fragt den EPG-Programmplan (aktuelle und n&auml;chste Sendung) ab</li>
+                <li><strong>getCurrentProgramInfo</strong> - Fragt Informationen zur aktuell laufenden Sendung ab (Titel, Beschreibung, Altersfreigabe, Zeiten)</li>
                 <li><strong>getAppList</strong> - Fragt alle installierten Anwendungen ab</li>
                 <li><strong>getLaunchPoints</strong> - Fragt die startbaren Anwendungen ab</li>
                 <li><strong>getExternalInputList</strong> - Fragt die externen Eing&auml;nge ab</li>
@@ -357,6 +392,10 @@ __END__
             Verbindungs-Timeout in Sekunden f&uuml;r den Socket-Aufbau (Standard: 0.1, Maximum: 10).</li>
             <li><strong>autoDiscoverApps</strong><br />
             Fragt nach dem Pairing automatisch die installierten Apps (LaunchPoints) ab, sodass diese in <code>launchApp</code> verf&uuml;gbar sind (Standard: 1).</li>
+            <li><strong>useSubscriptions</strong><br />
+            Aktiviert Echtzeit-Subscriptions f&uuml;r Audio, Vordergrund-App, Kanal, Power-Status und laufendes Programm (bei aktivem <code>channelGuide</code>) inkl. automatischer Erneuerung nach QuickStart+ Aufwachen (Standard: 1).</li>
+            <li><strong>reconnectBackoff</strong><br />
+            Aktiviert schrittweises Backoff des Reconnect-Intervalls (bis max. 60s), solange der TV nicht erreichbar ist (Standard: 0).</li>
             <li><strong>wakeupCmd</strong><br />
             Befehl zum Einschalten des LG TV. M&ouml;glich ist ein FHEM-Befehl oder Perl-Code in <code>{}</code>.</li>
         </ul>
@@ -370,15 +409,22 @@ __END__
             <li><strong>channelCount</strong> - Anzahl der zwischengespeicherten Kan&auml;le nach <code>getChannelList</code></li>
             <li><strong>channelName</strong> - Der Name des aktuellen TV-Kanals</li>
             <li><strong>channelMedia</strong> - Senderinformation</li>
+            <li><strong>channelCurrentDescription</strong> - Beschreibung der laufenden Sendung</li>
             <li><strong>channelCurrentEndTime</strong> - Ende der laufenden Sendung</li>
+            <li><strong>channelCurrentRating</strong> - Altersfreigabe / Rating der laufenden Sendung</li>
             <li><strong>channelCurrentStartTime</strong> - Start der laufenden Sendung</li>
             <li><strong>channelCurrentTitle</strong> - Der Name der laufenden Sendung</li>
+            <li><strong>channelNextDescription</strong> - Beschreibung der n&auml;chsten Sendung</li>
             <li><strong>channelNextEndTime</strong> - Ende der n&auml;chsten Sendung</li>
+            <li><strong>channelNextRating</strong> - Altersfreigabe / Rating der n&auml;chsten Sendung</li>
             <li><strong>channelNextStartTime</strong> - Start der n&auml;chsten Sendung</li>
             <li><strong>channelNextTitle</strong> - Der Name der n&auml;chsten Sendung</li>
             <li><strong>country</strong> - Konfiguriertes Land des TV</li>
             <li><strong>deviceId</strong> - Ger&auml;te-ID / MAC-Adresse aus den Software-Informationen</li>
+            <li><strong>deviceOS</strong> - Betriebssystem-Label aus dem WebOS-Hello-Event (z.B. <code>webOS</code>)</li>
+            <li><strong>deviceOSVersion</strong> - Release-Version des Betriebssystems aus dem WebOS-Hello-Event</li>
             <li><strong>extInput_&lt;Ger&auml;teeingang&gt;</strong> - Status der Eingangsquelle (<code>connect_true</code>, <code>connect_false</code>)</li>
+            <li><strong>featuresDvr</strong> - Gibt an, ob DVR-Aufnahmefunktion gemeldet wird (<code>true</code> / <code>false</code>)</li>
             <li><strong>firmwareVersion</strong> - Installierte Firmware-Version (major.minor)</li>
             <li><strong>input</strong> - Derzeit aktiver Ger&auml;teeingang</li>
             <li><strong>lastResponse</strong> - Status der letzten Anfrage (<code>ok</code>, <code>error - &lt;Fehlertext&gt;</code>)</li>
@@ -387,11 +433,12 @@ __END__
             <li><strong>modelCode</strong> - Interner Firmware-Modellcode</li>
             <li><strong>modelName</strong> - Modellbezeichnung des Fernsehers</li>
             <li><strong>mute</strong> - Der aktuelle Stumm-Status (<code>on</code> =&gt; Stumm, <code>off</code> =&gt; Laut)</li>
-            <li><strong>pairing</strong> - Der Status des Pairing (<code>paired</code> / <code>unpaired</code>)</li>
+            <li><strong>pairing</strong> - Der Status des Pairing (<code>paired</code> / <code>prompt</code> / <code>unpaired</code>)</li>
             <li><strong>power</strong> - Aktueller Power-Status (<code>on</code> / <code>off</code>)</li>
             <li><strong>powerState</strong> - Detaillierter WebOS-Power-Status (z.B. <code>Active</code>, <code>Screen Off</code>, <code>Active Standby</code>)</li>
             <li><strong>presence</strong> - Der aktuelle Ping-Status (<code>present</code> / <code>absent</code>)</li>
             <li><strong>productName</strong> - WebOS-Plattformname (z.B. <code>webOSTV 24</code>)</li>
+            <li><strong>programMode</strong> - Gemeldeter Programm-Modus aus den Systeminformationen</li>
             <li><strong>receiverType</strong> - Empfangsart / Tunertyp (z.B. <code>DVB</code>)</li>
             <li><strong>screen</strong> - Status des Bildschirms (<code>on</code> / <code>off</code>)</li>
             <li><strong>serialNumber</strong> - Seriennummer des Fernsehers (falls gemeldet)</li>
