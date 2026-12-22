@@ -36,7 +36,7 @@ use warnings;
 
 use JSON::PP     ();
 use Scalar::Util qw(blessed);
-use Socket       qw(inet_aton sockaddr_in SOL_SOCKET SO_BROADCAST);
+use Socket       qw(inet_aton sockaddr_in);
 use Try::Tiny;
 use autodie qw(:io);
 
@@ -246,6 +246,14 @@ my %openApps = (
 );
 
 my %openAppsPackageName = reverse %openApps;
+
+my %appAliases = (
+    'livetv'  => 'com.webos.app.livetv',
+    'amazon'  => 'amazon',
+    'youtube' => 'youtube.leanback.v4',
+    'netflix' => 'netflix',
+    'browser' => 'com.webos.app.browser',
+);
 
 my @remoteButtons = qw(
   HOME BACK ENTER UP DOWN LEFT RIGHT MENU EXIT INFO GUIDE LIST
@@ -464,7 +472,13 @@ sub Attr {
 sub AttrDisable {
     my ( $hash, $cmd, $name, $attrVal ) = @_;
 
-    if ( $cmd eq 'set' && defined($attrVal) && $attrVal eq '1' ) {
+    if ( $cmd eq 'set' ) {
+        if ( !defined($attrVal) || $attrVal !~ /\A[01]\z/x ) {
+            return "Invalid value for disable: must be '0' or '1'";
+        }
+    }
+
+    if ( $cmd eq 'set' && $attrVal eq '1' ) {
         ::RemoveInternalTimer($hash);
         Close($hash);
         ::readingsSingleUpdate( $hash, 'state', 'disabled', 1 );
@@ -787,13 +801,10 @@ sub ClearChannelReadings {
     ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentTitle',       '-' );
     ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentDescription', '-' );
     ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentRating',      '-' );
+    ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentTime',        '-' );
     ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentStartTime',   '-' );
     ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentEndTime',     '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelNextTitle',          '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelNextDescription',    '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelNextRating',         '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelNextStartTime',      '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelNextEndTime',        '-' );
+    ClearNextProgramReadings($hash);
     $hash->{helper}{device}{programEndTime} = 0;
 
     return;
@@ -840,17 +851,6 @@ sub Set {
         return;
     }
 
-    if ( $cmd eq 'statusRequest' ) {
-        return 'usage: statusRequest' if ( @args != 0 );
-        if ( $hash->{CD} && $hash->{helper}{device}{registered} == 1 ) {
-            RunStatusQueries( $hash, 1 );
-        }
-        elsif ( !::IsDisabled($name) ) {
-            Open($hash);
-        }
-        return;
-    }
-
     if ( $cmd eq 'on' ) {
         return SetOn( $hash, $name, @args );
     }
@@ -866,6 +866,8 @@ sub DispatchSetCommand {
     my ( $hash, $cmd, @args ) = @_;
 
     my %handlers = (
+        'reconnect'        => \&SetReconnect,
+        'statusRequest'    => \&SetStatusRequest,
         'off'              => \&SetOff,
         'screen'           => \&SetScreen,
         '3D'               => \&Set3D,
@@ -905,6 +907,46 @@ sub DispatchSetCommand {
     return "Unknown argument $cmd, choose one of " . BuildSetList($hash);
 }
 
+sub SetReconnect {
+    my ( $hash, @args ) = @_;
+    my $name = $hash->{NAME};
+
+    return 'usage: reconnect' if ( @args != 0 );
+
+    Close($hash);
+    delete $hash->{helper}{reconnectDelay};
+    Open($hash) if ( !::IsDisabled($name) );
+
+    return;
+}
+
+sub SetStatusRequest {
+    my ( $hash, @args ) = @_;
+    my $name = $hash->{NAME};
+
+    return 'usage: statusRequest' if ( @args != 0 );
+
+    if ( $hash->{CD} && $hash->{helper}{device}{registered} == 1 ) {
+        RunStatusQueries( $hash, 1 );
+        GetSystemInfo($hash);
+        GetSoftwareInfo($hash);
+        GetSoundOutput($hash);
+        if ( ::AttrVal( $name, 'autoDiscoverApps', 1 ) == 1 ) {
+            GetLaunchPoints($hash);
+        }
+        if ( ::ReadingsVal( $name, 'launchApp', 'none' ) eq 'TV' ) {
+            GetCurrentProgramInfo($hash);
+            GetChannelProgramInfo($hash);
+        }
+    }
+    elsif ( !::IsDisabled($name) ) {
+        delete $hash->{helper}{reconnectDelay};
+        Open($hash);
+    }
+
+    return;
+}
+
 sub BuildSetList {
     my $hash = shift;
 
@@ -921,6 +963,7 @@ sub BuildSetList {
     my @parts = (
         'connect:noArg',
         'disconnect:noArg',
+        'reconnect:noArg',
         'pairing:noArg',
         'statusRequest:noArg',
         'on:noArg',
@@ -976,12 +1019,32 @@ sub BuildSetList {
         && ref( $hash->{helper}{device}{inputs} ) eq 'HASH'
         && scalar( keys %{ $hash->{helper}{device}{inputs} } ) > 0 )
     {
-        push @parts,
-          'input:'
-          . join( q{,}, sort keys %{ $hash->{helper}{device}{inputs} } );
+        my @inputNames =
+          grep { $_ ne 'LiveTV' }
+          sort keys %{ $hash->{helper}{device}{inputs} };
+        push @parts, 'input:' . join( q{,}, 'LiveTV', @inputNames );
+    }
+    else {
+        push @parts, 'input';
     }
 
     return join( q{ }, @parts );
+}
+
+sub ScheduleWakeupReconnect {
+    my $hash = shift;
+    my $name = $hash->{NAME};
+
+    delete $hash->{helper}{reconnectDelay};
+
+    if ( !$hash->{CD} && !::IsDisabled($name) ) {
+        ::RemoveInternalTimer( $hash,
+            \&FHEM::Devices::LGTV::LGTVWebOS::TimerStatusRequest );
+        ::InternalTimer( ::gettimeofday() + 2,
+            \&FHEM::Devices::LGTV::LGTVWebOS::TimerStatusRequest, $hash );
+    }
+
+    return;
 }
 
 sub SetOn {
@@ -995,6 +1058,7 @@ sub SetOn {
             ::AttrVal( $name, 'wakeOnLanMAC',       0 ),
             ::AttrVal( $name, 'wakeOnLanBroadcast', '255.255.255.255' )
         );
+        ScheduleWakeupReconnect($hash);
         return;
     }
 
@@ -1010,6 +1074,7 @@ sub SetOn {
 "LGTV_WebOS ($name) - executing wake-up command (Perl) returned: $err"
                 );
             }
+            ScheduleWakeupReconnect($hash);
             return;
         }
 
@@ -1017,6 +1082,7 @@ sub SetOn {
             "LGTV_WebOS ($name) - executing wake-up command (fhem): $wakeupCmd"
         );
         ::fhem($wakeupCmd);
+        ScheduleWakeupReconnect($hash);
         return;
     }
 
@@ -1207,12 +1273,25 @@ sub ResolveAppId {
 
     return $openApps{$appName} if ( exists( $openApps{$appName} ) );
 
-    if (   exists( $hash->{helper}{device}{apps} )
-        && ref( $hash->{helper}{device}{apps} ) eq 'HASH'
-        && exists( $hash->{helper}{device}{apps}{$appName} ) )
-    {
-        return $hash->{helper}{device}{apps}{$appName};
+    my $dynApps =
+      ( exists( $hash->{helper}{device}{apps} )
+          && ref( $hash->{helper}{device}{apps} ) eq 'HASH' )
+      ? $hash->{helper}{device}{apps}
+      : {};
+
+    return $dynApps->{$appName} if ( exists( $dynApps->{$appName} ) );
+
+    my $lcName = lc($appName);
+
+    for my $key ( sort keys %{$dynApps} ) {
+        return $dynApps->{$key} if ( lc($key) eq $lcName );
     }
+
+    for my $key ( sort keys %openApps ) {
+        return $openApps{$key} if ( lc($key) eq $lcName );
+    }
+
+    return $appAliases{$lcName} if ( exists( $appAliases{$lcName} ) );
 
     # Allow passing raw WebOS appId directly
     return $appName;
@@ -1273,9 +1352,16 @@ sub SetOpenURL {
 sub SetInput {
     my ( $hash, @args ) = @_;
 
-    return 'usage: input <inputLabel>' if ( @args < 1 );
+    return 'usage: input <inputLabel|inputId>' if ( @args < 1 );
 
     my $inputLabel = join( q{ }, @args );
+
+    if ( lc($inputLabel) eq 'livetv' || lc($inputLabel) eq 'tv' ) {
+        my %payload = ( $lgCommands{launchApp}->[1] => $openApps{TV} );
+        $hash->{helper}{device}{runsetcmd}++;
+        return CreateSendCommand( $hash, $lgCommands{launchApp}->[0],
+            \%payload );
+    }
 
     if ( exists( $hash->{helper}{device}{inputids}{$inputLabel} )
         && defined( $hash->{helper}{device}{inputids}{$inputLabel} ) )
@@ -1294,6 +1380,13 @@ sub SetInput {
               $hash->{helper}{device}{inputs}{$inputLabel}, );
         $hash->{helper}{device}{runsetcmd}++;
         return CreateSendCommand( $hash, $lgCommands{launchApp}->[0],
+            \%payload );
+    }
+
+    if ( $inputLabel =~ /\A[A-Za-z0-9_-]+\z/x ) {
+        my %payload = ( $lgCommands{switchInput}->[1] => $inputLabel );
+        $hash->{helper}{device}{runsetcmd}++;
+        return CreateSendCommand( $hash, $lgCommands{switchInput}->[0],
             \%payload );
     }
 
@@ -1352,19 +1445,38 @@ sub FindChannelByNumber {
     return;
 }
 
+sub NormalizeChannelName {
+    my $val = shift;
+
+    return q{} unless ( defined($val) );
+
+    my $decoded = $val;
+    if ( !Encode::is_utf8($decoded) ) {
+        try {
+            $decoded = Encode::decode_utf8( $val, Encode::FB_CROAK() );
+        }
+        catch {
+            $decoded = $val;
+        };
+    }
+
+    utf8::upgrade($decoded);
+    $decoded = lc($decoded);
+    $decoded =~ s/\s+//xg;
+
+    return $decoded;
+}
+
 sub FindChannelByName {
     my ( $hash, $targetName ) = @_;
 
     return unless ( ref( $hash->{helper}{device}{channels} ) eq 'HASH' );
 
-    my $needle = lc($targetName);
-    $needle =~ s/\s+//xg;
+    my $needle = NormalizeChannelName($targetName);
 
     for my $ch ( values %{ $hash->{helper}{device}{channels} } ) {
         next unless ( defined( $ch->{channelName} ) );
-        my $candidate = lc( $ch->{channelName} );
-        $candidate =~ s/\s+//xg;
-        return $ch if ( $candidate eq $needle );
+        return $ch if ( NormalizeChannelName( $ch->{channelName} ) eq $needle );
     }
 
     return;
@@ -1712,8 +1824,15 @@ sub FormatSystemInfo {
 }
 
 sub Open {
-    my $hash     = shift;
-    my $name     = $hash->{NAME};
+    my $hash = shift;
+    my $name = $hash->{NAME};
+
+    if ( $hash->{CD} ) {
+        ::Log3( $name, 4,
+            "LGTV_WebOS ($name) - socket already open, skipping Open" );
+        return;
+    }
+
     my $host     = $hash->{HOST};
     my $portMode = ::AttrVal( $name, 'port',           'auto' );
     my $timeout  = ::AttrVal( $name, 'connectTimeout', 0.1 );
@@ -2227,7 +2346,15 @@ sub WriteDeviceReadings {
     my $hash        = shift;
     my $decode_json = shift;
 
-    for my $device ( @{ $decode_json->{payload}{devices} } ) {
+    my $devices = $decode_json->{payload}{devices};
+    return if ( ref($devices) ne 'ARRAY' || scalar( @{$devices} ) == 0 );
+
+    $hash->{helper}{device}{inputs}     = {};
+    $hash->{helper}{device}{inputapps}  = {};
+    $hash->{helper}{device}{inputids}   = {};
+    $hash->{helper}{device}{inputports} = {};
+
+    for my $device ( @{$devices} ) {
         next if ( ref($device) ne 'HASH' || !defined( $device->{label} ) );
 
         my $label = ::makeDeviceName( EncodeReadingValue( $device->{label} ) );
@@ -2258,21 +2385,65 @@ sub WriteDeviceReadings {
     return;
 }
 
+sub WriteProgramEntry {
+    my ( $hash, $prefix, $program, $startStr, $endStr ) = @_;
+
+    my $title = EncodeReadingValue( $program->{programName} // '-' );
+    my $desc  = EncodeReadingValue( $program->{description} // '-' );
+    my $rating =
+      (      ref( $program->{rating} ) eq 'ARRAY'
+          && ref( $program->{rating}->[0] ) eq 'HASH'
+          && defined( $program->{rating}->[0]->{ratingValue} ) )
+      ? EncodeReadingValue( $program->{rating}->[0]->{ratingValue} )
+      : '-';
+    my $timeRange =
+      FormatTimeRange( $program->{localStartTime}, $program->{localEndTime} );
+
+    ::readingsBulkUpdateIfChanged(
+        $hash,
+        $prefix . 'Title',
+        $title ne q{} ? $title : '-'
+    );
+    ::readingsBulkUpdateIfChanged(
+        $hash,
+        $prefix . 'Description',
+        $desc ne q{} ? $desc : '-'
+    );
+    ::readingsBulkUpdateIfChanged(
+        $hash,
+        $prefix . 'Rating',
+        $rating ne q{} ? $rating : '-'
+    );
+    ::readingsBulkUpdateIfChanged( $hash, $prefix . 'Time', $timeRange );
+    ::readingsBulkUpdateIfChanged(
+        $hash,
+        $prefix . 'StartTime',
+        $startStr // '-'
+    );
+    ::readingsBulkUpdateIfChanged( $hash, $prefix . 'EndTime', $endStr // '-' );
+
+    return;
+}
+
+sub ClearNextProgramReadings {
+    my $hash = shift;
+
+    ::readingsBulkUpdateIfChanged( $hash, 'channelNextTitle',       '-' );
+    ::readingsBulkUpdateIfChanged( $hash, 'channelNextDescription', '-' );
+    ::readingsBulkUpdateIfChanged( $hash, 'channelNextRating',      '-' );
+    ::readingsBulkUpdateIfChanged( $hash, 'channelNextTime',        '-' );
+    ::readingsBulkUpdateIfChanged( $hash, 'channelNextStartTime',   '-' );
+    ::readingsBulkUpdateIfChanged( $hash, 'channelNextEndTime',     '-' );
+
+    return;
+}
+
 sub WriteCurrentProgramReadings {
     my $hash        = shift;
     my $decode_json = shift;
     my $payload     = $decode_json->{payload};
 
     require Date::Parse;
-
-    my $title = EncodeReadingValue( $payload->{programName} // '-' );
-    my $desc  = EncodeReadingValue( $payload->{description} // '-' );
-    my $rating =
-      (      ref( $payload->{rating} ) eq 'ARRAY'
-          && ref( $payload->{rating}->[0] ) eq 'HASH'
-          && defined( $payload->{rating}->[0]->{ratingValue} ) )
-      ? EncodeReadingValue( $payload->{rating}->[0]->{ratingValue} )
-      : '-';
 
     my $startStr = FormatStartEndTime( $payload->{localStartTime} );
     my $endStr   = FormatStartEndTime( $payload->{localEndTime} );
@@ -2283,15 +2454,7 @@ sub WriteCurrentProgramReadings {
           if ( defined($endEpoch) );
     }
 
-    ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentTitle', $title );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentDescription',
-        $desc ne q{} ? $desc : '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentRating',
-        $rating ne q{} ? $rating : '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentStartTime',
-        $startStr // '-' );
-    ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentEndTime',
-        $endStr // '-' );
+    WriteProgramEntry( $hash, 'channelCurrent', $payload, $startStr, $endStr );
 
     return;
 }
@@ -2313,43 +2476,21 @@ sub WriteProgramlistReadings {
         my $endEpoch = Date::Parse::str2time($endStr);
         next if ( !defined($endEpoch) || $endEpoch <= time() );
 
-        my $title = EncodeReadingValue( $program->{programName} // '-' );
-        my $desc  = EncodeReadingValue( $program->{description} // '-' );
-        my $rating =
-          (      ref( $program->{rating} ) eq 'ARRAY'
-              && ref( $program->{rating}->[0] ) eq 'HASH'
-              && defined( $program->{rating}->[0]->{ratingValue} ) )
-          ? EncodeReadingValue( $program->{rating}->[0]->{ratingValue} )
-          : '-';
-
         if ( $count == 0 ) {
             $hash->{helper}{device}{programEndTime} = $endEpoch;
-            ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentTitle',
-                $title );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentDescription',
-                $desc ne q{} ? $desc : '-' );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentRating',
-                $rating ne q{} ? $rating : '-' );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentStartTime',
-                $startStr // '-' );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelCurrentEndTime',
+            WriteProgramEntry( $hash, 'channelCurrent', $program, $startStr,
                 $endStr );
         }
         elsif ( $count == 1 ) {
-            ::readingsBulkUpdateIfChanged( $hash, 'channelNextTitle', $title );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelNextDescription',
-                $desc ne q{} ? $desc : '-' );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelNextRating',
-                $rating ne q{} ? $rating : '-' );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelNextStartTime',
-                $startStr // '-' );
-            ::readingsBulkUpdateIfChanged( $hash, 'channelNextEndTime',
+            WriteProgramEntry( $hash, 'channelNext', $program, $startStr,
                 $endStr );
         }
 
         $count++;
         last if ( $count > 1 );
     }
+
+    ClearNextProgramReadings($hash) if ( $count < 2 );
 
     return;
 }
@@ -2368,7 +2509,10 @@ sub WriteAppListReadings {
       || $decode_json->{payload}{apps}
       || [];
 
-    return unless ( ref($items) eq 'ARRAY' );
+    return if ( ref($items) ne 'ARRAY' || scalar( @{$items} ) == 0 );
+
+    $hash->{helper}{device}{apps}     = {};
+    $hash->{helper}{device}{appnames} = {};
 
     for my $app ( @{$items} ) {
         next if ( ref($app) ne 'HASH' );
@@ -2887,9 +3031,7 @@ sub WriteCollectionReadings {
         return;
     }
 
-    if ( ref( $payload->{programList} ) eq 'ARRAY'
-        && scalar( @{ $payload->{programList} } ) > 0 )
-    {
+    if ( ref( $payload->{programList} ) eq 'ARRAY' ) {
         WriteProgramlistReadings( $hash, $decode_json );
         return;
     }
@@ -3729,7 +3871,9 @@ sub GetSoundOutput {
     my $name = $hash->{NAME};
 
     ::Log3( $name, 4, "LGTV_WebOS ($name) - GetSoundOutput" );
-    CreateSendCommand( $hash, $lgCommands{getSoundOutput}->[0], undef );
+    CreateSendCommand( $hash, $lgCommands{getSoundOutput}->[0], undef )
+      if ( !$hash->{helper}{device}{unsupported}
+        { $lgCommands{getSoundOutput}->[0] } );
 
     return;
 }
@@ -3874,6 +4018,21 @@ sub FormatStartEndTime {
 "$timeArray[0]-$timeArray[1]-$timeArray[2] $timeArray[3]:$timeArray[4]:$timeArray[5]";
 }
 
+sub FormatTimeRange {
+    my ( $startRaw, $endRaw ) = @_;
+
+    my @parts;
+    for my $raw ( $startRaw, $endRaw ) {
+        next unless ( defined($raw) );
+        my ( $hh, $mm ) =
+          $raw =~ /\A\d{4},\d{1,2},\d{1,2},(\d{1,2}),(\d{1,2}),\d{1,2}\z/x;
+        push @parts, sprintf( '%02d:%02d', $hh, $mm )
+          if ( defined($hh) && defined($mm) );
+    }
+
+    return scalar(@parts) == 2 ? "$parts[0] - $parts[1]" : ( $parts[0] // '-' );
+}
+
 ############ Presence Erkennung Begin #################
 sub Presence {
     my $hash = shift;
@@ -4007,7 +4166,11 @@ sub WakeUp_Udp {
         return 1;
     }
 
-    my $sock = IO::Socket::INET->new( Proto => 'udp' );
+    my $sock = IO::Socket::INET->new(
+        Proto     => 'udp',
+        Broadcast => 1,
+        Timeout   => 3,
+    );
     if ( !$sock ) {
         ::Log3( $name, 3,
             "sub WakeUp_Udp ($name) - Can't create WOL socket: $!" );
@@ -4018,13 +4181,12 @@ sub WakeUp_Udp {
     my $packet =
       pack( 'C6H*', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, $mac_addr x 16 );
 
-    setsockopt( $sock, SOL_SOCKET, SO_BROADCAST, 1 )
-      or ::Log3( $name, 3, "sub WakeUp_Udp ($name) - setsockopt failed: $!" );
-    send( $sock, $packet, 0, $sock_addr )
-      or ::Log3( $name, 3, "sub WakeUp_Udp ($name) - send failed: $!" );
+    if ( !$sock->send( $packet, 0, $sock_addr ) ) {
+        ::Log3( $name, 3, "sub WakeUp_Udp ($name) - send failed: $!" );
+    }
     {
         no autodie qw(:io);
-        close($sock);
+        $sock->close();
     }
 
     return 1;

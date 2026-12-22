@@ -41,11 +41,12 @@ Syntax: `set <name> <command> [<parameter>]`
 
 | Command | Arguments | Description |
 | :--- | :--- | :--- |
-| `connect` | — | Opens the WebSocket connection to the TV (triggers pairing if needed). |
+| `connect` | — | Opens the WebSocket connection to the TV (triggers pairing if needed; no-op if already connected). |
 | `disconnect` | — | Cleanly closes the main and pointer WebSocket connections. |
+| `reconnect` | — | Cleanly closes any active connection, resets reconnect backoff, and opens a fresh WebSocket connection. |
 | `pairing` | — | Sends a pairing request to the TV (resets fallback state and re-registers). |
-| `statusRequest` | — | Immediately polls the current TV status on an active connection (or connects if not disabled). |
-| `on` | — | Powers on the TV via `wakeOnLanMAC`, `wakeupCmd`, or `ssap://system/turnOn`. |
+| `statusRequest` | — | Immediately triggers a full refresh on an active connection (status, system/software info, sound output, launch points, and EPG on Live TV), or connects immediately if disconnected and not disabled. |
+| `on` | — | Powers on the TV via `wakeOnLanMAC`, `wakeupCmd`, or `ssap://system/turnOn` (resets backoff and schedules a quick reconnect after WoL/`wakeupCmd`). |
 | `off` | — | Powers off the TV (`ssap://system/turnOff`). |
 | `screen` | `on` \| `off` | Turns only the display panel on or off while keeping the TV and audio active. |
 | `pictureMode` | `<mode>` | Switches the TV picture mode (`vivid`, `standard`, `eco`, `cinema`, `sports`, `game`, `expert1`, `expert2`, `filmMaker`, `aps`). |
@@ -71,7 +72,7 @@ Syntax: `set <name> <command> [<parameter>]`
 | `channelDown` | — | Switches to the previous TV channel. |
 | `channel` | `<number\|name>` | Switches to a channel by number (preferring cached `channelId` when available) or by fuzzy station name. |
 | `station` | `<stationName>` | Switches to a cached TV station by name (case- and whitespace-insensitive). |
-| `input` | `<inputLabel>` | Switches to a discovered external input (e.g. `HDMI_1`, `HDMI_2`). |
+| `input` | `<inputLabel\|inputId>` | Switches to a discovered external input (e.g. `HDMI_1`, `HDMI_2`), `LiveTV`, or a raw WebOS `inputId`. |
 | `3D` | `on` \| `off` | Turns 3D playback mode on or off (on TVs supporting 3D). |
 | `clearInputList` | — | Clears the cached list of external inputs. |
 
@@ -79,7 +80,7 @@ Syntax: `set <name> <command> [<parameter>]`
 
 | Command | Arguments | Description |
 | :--- | :--- | :--- |
-| `launchApp` | `<appName\|appId>` | Launches a built-in app, dynamically discovered app, or raw WebOS app ID (e.g. `TV`, `Netflix`, `YouTube`, `Disney+`, `JellyFin`, `org.example.app`). |
+| `launchApp` | `<appName\|appId>` | Launches a built-in app, dynamically discovered app, or raw WebOS app ID (case-insensitive with aliases like `livetv`, `youtube`, `amazon`, `netflix`, `browser`; e.g. `TV`, `Netflix`, `YouTube`, `Disney+`, `JellyFin`, `org.example.app`). |
 | `closeApp` | `[<appName\|appId>]` | Closes the specified application, or the currently active foreground app if omitted. |
 | `openURL` | `<http(s)://url>` | Opens the specified URL in the TV's built-in web browser. |
 | `clearAppList` | — | Clears the cached list of dynamically discovered applications. |
