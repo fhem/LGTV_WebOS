@@ -284,13 +284,14 @@ sub Define {
     my $name = $a[0];
     my $host = $a[2];
 
-    $hash->{HOST}               = $host;
-    $hash->{VERSION}            = version->parse($VERSION)->normal;
-    $hash->{PARTIAL}            = q{};
-    $hash->{helper}{wsUpgraded} = 0;
-    $hash->{helper}{wsFrag}     = q{};
-    $hash->{helper}{reqSeq}     = 0;
-    $hash->{helper}{requests}   = {};
+    $hash->{HOST}                          = $host;
+    $hash->{VERSION}                       = version->parse($VERSION)->normal;
+    $hash->{PARTIAL}                       = q{};
+    $hash->{helper}{wsUpgraded}            = 0;
+    $hash->{helper}{wsFrag}                = q{};
+    $hash->{helper}{reqSeq}                = 0;
+    $hash->{helper}{requests}              = {};
+    $hash->{helper}{awaitingResponseSince} = 0;
     $hash->{helper}{device}{channelguide}{counter} = 0;
     $hash->{helper}{device}{registered}            = 0;
     $hash->{helper}{device}{runsetcmd}             = 0;
@@ -475,6 +476,9 @@ sub TimerStatusRequest {
     my $interval = ::AttrVal( $name, 'interval', $DEFAULT_INTERVAL );
     $interval = $MIN_INTERVAL if ( $interval < $MIN_INTERVAL );
 
+    SocketKeepAlive($hash)
+      if ( $hash->{CD} && ::AttrVal( $name, 'keepAliveCheckTime', 0 ) > 0 );
+
     ::readingsBeginUpdate($hash);
 
     if (   !::IsDisabled($name)
@@ -487,6 +491,11 @@ sub TimerStatusRequest {
           if ( ::AttrVal( $name, 'pingPresence', 0 ) == 1 );
 
         RunStatusQueries($hash);
+    }
+    elsif ( !::IsDisabled($name) && $hash->{CD} ) {
+        ::Log3( $name, 4,
+            "LGTV_WebOS ($name) - connected, waiting for pairing registration"
+        );
     }
     elsif ( ::IsDisabled($name) ) {
         Close($hash);
@@ -519,9 +528,6 @@ sub TimerStatusRequest {
     ::InternalTimer( ::gettimeofday() + $interval,
         \&FHEM::Devices::LGTV::LGTVWebOS::TimerStatusRequest, $hash );
 
-    SocketKeepAlive($hash)
-      if ( ::AttrVal( $name, 'keepAliveCheckTime', 0 ) > 0 );
-
     return;
 }
 
@@ -530,44 +536,61 @@ sub RunStatusQueries {
     my $force = shift // 0;
     my $name  = $hash->{NAME};
 
+    ::RemoveInternalTimer( $hash,
+        \&FHEM::Devices::LGTV::LGTVWebOS::RunStatusQueries );
+
+    return if ( !$hash->{CD} || $hash->{helper}{device}{registered} != 1 );
+
     PrunePendingRequests($hash);
+
+    my $interval = ::AttrVal( $name, 'interval', $DEFAULT_INTERVAL );
+    $interval = $MIN_INTERVAL if ( $interval < $MIN_INTERVAL );
+
+    GetAudioStatus($hash);
+
+    my @staggered;
+
+    if ( ::ReadingsVal( $name, 'launchApp', 'TV' ) eq 'TV' ) {
+        push @staggered, \&FHEM::Devices::LGTV::LGTVWebOS::GetCurrentChannel;
+    }
+
+    push @staggered, \&FHEM::Devices::LGTV::LGTVWebOS::GetForegroundAppInfo;
+
+    if (
+        !$hash->{helper}{device}{unsupported}{ $lgCommands{get3DStatus}->[0] } )
+    {
+        push @staggered, \&FHEM::Devices::LGTV::LGTVWebOS::Get3DStatus;
+    }
+
+    push @staggered, \&FHEM::Devices::LGTV::LGTVWebOS::GetExternalInputList;
+
+    if (
+        !$hash->{helper}{device}{unsupported}{ $lgCommands{getPowerState}->[0] }
+      )
+    {
+        push @staggered, \&FHEM::Devices::LGTV::LGTVWebOS::GetPowerState;
+    }
 
     if (   !$force
         && ( $hash->{helper}{device}{channelguide}{counter} // 0 ) > 2
         && ::AttrVal( $name, 'channelGuide', 0 ) == 1
         && ::ReadingsVal( $name, 'launchApp', 'TV' ) eq 'TV' )
     {
-        GetChannelProgramInfo($hash);
+        push @staggered,
+          \&FHEM::Devices::LGTV::LGTVWebOS::GetChannelProgramInfo;
         $hash->{helper}{device}{channelguide}{counter} = 0;
-        return;
     }
 
-    GetAudioStatus($hash);
+    my $count = scalar(@staggered);
+    if ( $count > 0 ) {
+        my $step = $interval / ( $count + 1 );
+        $step = 1 if ( $step < 1 );
+        my $now = ::gettimeofday();
 
-    if ( ::ReadingsVal( $name, 'launchApp', 'TV' ) eq 'TV' ) {
-        ::InternalTimer( ::gettimeofday() + 1,
-            \&FHEM::Devices::LGTV::LGTVWebOS::GetCurrentChannel, $hash );
-    }
-
-    ::InternalTimer( ::gettimeofday() + 2,
-        \&FHEM::Devices::LGTV::LGTVWebOS::GetForegroundAppInfo, $hash );
-
-    if (
-        !$hash->{helper}{device}{unsupported}{ $lgCommands{get3DStatus}->[0] } )
-    {
-        ::InternalTimer( ::gettimeofday() + 3,
-            \&FHEM::Devices::LGTV::LGTVWebOS::Get3DStatus, $hash );
-    }
-
-    ::InternalTimer( ::gettimeofday() + 4,
-        \&FHEM::Devices::LGTV::LGTVWebOS::GetExternalInputList, $hash );
-
-    if (
-        !$hash->{helper}{device}{unsupported}{ $lgCommands{getPowerState}->[0] }
-      )
-    {
-        ::InternalTimer( ::gettimeofday() + 5,
-            \&FHEM::Devices::LGTV::LGTVWebOS::GetPowerState, $hash );
+        for my $idx ( 0 .. $count - 1 ) {
+            ::InternalTimer( $now + ( ( $idx + 1 ) * $step ),
+                $staggered[$idx], $hash );
+        }
     }
 
     return;
@@ -588,6 +611,9 @@ sub RunInitialDiscovery {
     if ( ::AttrVal( $name, 'autoDiscoverApps', 1 ) == 1 ) {
         GetLaunchPoints($hash);
     }
+
+    ::InternalTimer( ::gettimeofday() + 2,
+        \&FHEM::Devices::LGTV::LGTVWebOS::RunStatusQueries, $hash );
 
     return;
 }
@@ -1346,17 +1372,18 @@ sub Open {
         return;
     }
 
-    $hash->{FD}                          = $socket->fileno();
-    $hash->{CD}                          = $socket;
-    $hash->{PORT}                        = $connectedPort;
-    $hash->{PARTIAL}                     = q{};
-    $hash->{helper}{wsUpgraded}          = 0;
-    $hash->{helper}{wsFrag}              = q{};
-    $hash->{helper}{device}{registered}  = 0;
-    $hash->{helper}{device}{runsetcmd}   = 0;
-    $hash->{helper}{device}{unsupported} = {};
-    $hash->{helper}{requests}            = {};
-    $selectlist{$name}                   = $hash;
+    $hash->{FD}                            = $socket->fileno();
+    $hash->{CD}                            = $socket;
+    $hash->{PORT}                          = $connectedPort;
+    $hash->{PARTIAL}                       = q{};
+    $hash->{helper}{wsUpgraded}            = 0;
+    $hash->{helper}{wsFrag}                = q{};
+    $hash->{helper}{device}{registered}    = 0;
+    $hash->{helper}{device}{runsetcmd}     = 0;
+    $hash->{helper}{device}{unsupported}   = {};
+    $hash->{helper}{requests}              = {};
+    $hash->{helper}{awaitingResponseSince} = 0;
+    $selectlist{$name}                     = $hash;
 
     $hash->{helper}->{lastResponse} =
       int( ::gettimeofday() );    # Check Socket KeepAlive
@@ -1377,6 +1404,8 @@ sub Close {
     ClosePointerSocket($hash);
 
     ::RemoveInternalTimer( $hash,
+        \&FHEM::Devices::LGTV::LGTVWebOS::RunStatusQueries );
+    ::RemoveInternalTimer( $hash,
         \&FHEM::Devices::LGTV::LGTVWebOS::GetCurrentChannel );
     ::RemoveInternalTimer( $hash,
         \&FHEM::Devices::LGTV::LGTVWebOS::GetForegroundAppInfo );
@@ -1386,6 +1415,8 @@ sub Close {
         \&FHEM::Devices::LGTV::LGTVWebOS::GetExternalInputList );
     ::RemoveInternalTimer( $hash,
         \&FHEM::Devices::LGTV::LGTVWebOS::GetPowerState );
+    ::RemoveInternalTimer( $hash,
+        \&FHEM::Devices::LGTV::LGTVWebOS::GetChannelProgramInfo );
 
     return if ( !$hash->{CD} );
 
@@ -1403,12 +1434,13 @@ sub Close {
     delete( $selectlist{$name} );
     delete( $hash->{FD} );
 
-    $hash->{helper}{wsUpgraded}         = 0;
-    $hash->{helper}{wsFrag}             = q{};
-    $hash->{helper}{device}{registered} = 0;
-    $hash->{helper}{device}{runsetcmd}  = 0;
-    $hash->{helper}{requests}           = {};
-    $hash->{helper}{pointerQueue}       = [];
+    $hash->{helper}{wsUpgraded}            = 0;
+    $hash->{helper}{wsFrag}                = q{};
+    $hash->{helper}{device}{registered}    = 0;
+    $hash->{helper}{device}{runsetcmd}     = 0;
+    $hash->{helper}{requests}              = {};
+    $hash->{helper}{pointerQueue}          = [];
+    $hash->{helper}{awaitingResponseSince} = 0;
 
     if ( !::IsDisabled($name) ) {
         ::readingsSingleUpdate( $hash, 'state', 'off', 1 );
@@ -1461,10 +1493,15 @@ sub SocketKeepAlive {
     my $hash = shift;
     my $name = $hash->{NAME};
 
-    if (
-        int( ::gettimeofday() ) - int( $hash->{helper}->{lastResponse} // 0 ) >
-        ::AttrVal( $name, 'keepAliveCheckTime', 0 ) )
-    {
+    return if ( !$hash->{CD} );
+
+    my $keepAliveTime = ::AttrVal( $name, 'keepAliveCheckTime', 0 );
+    return if ( $keepAliveTime <= 0 );
+
+    my $awaitingSince = $hash->{helper}{awaitingResponseSince} // 0;
+    return if ( $awaitingSince <= 0 );
+
+    if ( ::gettimeofday() - $awaitingSince > $keepAliveTime ) {
         SocketClosePresenceAbsent( $hash, 'absent' );
         ::Log3( $name, 4,
 "LGTV_WebOS ($name) - KeepAlive It looks like there no Data more response"
@@ -1483,9 +1520,6 @@ sub Read {
     my $readError = 0;
 
     ::Log3( $name, 4, "LGTV_WebOS ($name) - ReadFn started" );
-
-    $hash->{helper}->{lastResponse} =
-      int( ::gettimeofday() );    # Check Socket KeepAlive
 
     try {
         $len = sysread( $hash->{CD}, $buf, 16384 );
@@ -1530,6 +1564,9 @@ sub ProcessRead {
 
     my $name   = $hash->{NAME};
     my $buffer = ( $hash->{PARTIAL} // q{} ) . $data;
+
+    $hash->{helper}->{lastResponse} = int( ::gettimeofday() );
+    $hash->{helper}{awaitingResponseSince} = 0;
 
     ::Log3( $name, 4,
         "LGTV_WebOS ($name) - process read, buffer length: "
@@ -1673,7 +1710,9 @@ sub Handshake {
     $wsHandshakeCmd .= "Sec-WebSocket-Key: ${wsKey}\r\n";
     $wsHandshakeCmd .= "\r\n";
 
-    $hash->{helper}{wsKey} = $wsKey;
+    $hash->{helper}{wsKey}                 = $wsKey;
+    $hash->{helper}{awaitingResponseSince} = ::gettimeofday()
+      unless ( $hash->{helper}{awaitingResponseSince} );
 
     Write( $hash, $wsHandshakeCmd );
     ::Log3( $name, 4, "LGTV_WebOS ($name) - send Handshake to WriteFn" );
@@ -2187,10 +2226,16 @@ sub HandleErrorResponse {
     if (   $errMsg eq '401 insufficient permissions'
         || $errMsg eq '401 insufficient permissions (not registered)' )
     {
-        if (   !$hash->{helper}{device}{registered}
-            || !$hash->{helper}{device}{unsignedPairing} )
+        if ( $errMsg eq '401 insufficient permissions (not registered)'
+            || !$hash->{helper}{device}{registered} )
         {
             ::readingsBulkUpdateIfChanged( $hash, 'pairing', 'unpaired' );
+        }
+        elsif ( $req && defined( $req->{uri} ) ) {
+            $hash->{helper}{device}{unsupported}{ $req->{uri} } = 1;
+            ::Log3( $name, 4,
+"LGTV_WebOS ($name) - insufficient permissions for optional endpoint $req->{uri}, disabling polling"
+            );
         }
     }
 
@@ -2521,6 +2566,9 @@ sub CreateSendCommand {
     };
 
     ::Log3( $name, 5, "LGTV_WebOS ($name) - Sending command: $cmd" );
+
+    $hash->{helper}{awaitingResponseSince} = ::gettimeofday()
+      unless ( $hash->{helper}{awaitingResponseSince} );
 
     Write( $hash, Hybi10Encode( $cmd, 'text', 1 ) );
 
@@ -2915,6 +2963,8 @@ sub GetChannelProgramInfo {
     my $hash = shift;
     my $name = $hash->{NAME};
 
+    ::RemoveInternalTimer( $hash,
+        \&FHEM::Devices::LGTV::LGTVWebOS::GetChannelProgramInfo );
     ::Log3( $name, 4,
         "LGTV_WebOS ($name) - GetChannelProgramInfo: "
           . ( $hash->{helper}{device}{runsetcmd} // 0 ) );
