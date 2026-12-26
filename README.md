@@ -194,7 +194,7 @@ If the TV responds with `404 no such service or method` to a polled endpoint (fo
   ```
 
 ### 8. Real-Time Subscriptions, QuickStart+ Wake-Up & Secure Key Persistence
-* **Push subscriptions (`useSubscriptions`):** Instead of waiting for the next polling cycle, the TV pushes volume, mute, app, channel, power-state, and current EPG updates immediately. When the TV wakes from `Active Standby` / QuickStart+ to `Active`, subscriptions and state are renewed automatically.
+* **Push subscriptions (`useSubscriptions`):** Instead of waiting for the next polling cycle, the TV pushes volume, mute, app, channel, power-state, and current EPG updates immediately. During QuickStart+ / Always Ready standby (`Active Standby`, `Suspend`, `Power Off`) or WebSocket server shutdown (`CLOSE` code `1001` `server shutting down` / `1013` `Try Again Later` / HTTP `503`), `state`, `power`, and `screen` accurately report `off` without `on`/`off` flapping, and subscriptions renew automatically when the TV wakes back to `Active`.
 * **Persistent pairing key (`KeyValueFn`):** The negotiated `lgKey` is persisted in both the `lgKey` reading and FHEM's internal `KeyValue` store (`setKeyValue`/`getKeyValue`), migrated automatically on `rename` (`RenameFn`), and cleaned up on `delete` (`DeleteFn`).
 * **Handshake watchdog & backoff:** A 10-second handshake timeout resets stalled connections automatically, and optional `reconnectBackoff` reduces reconnect attempts up to 60s while the TV is off.
 

@@ -312,8 +312,8 @@ __END__
         <li><strong>modelName</strong> - Commercial TV model name</li>
         <li><strong>mute</strong> - Current mute state (<code>on</code> / <code>off</code>)</li>
         <li><strong>pairing</strong> - Pairing state (<code>paired</code> / <code>prompt</code> / <code>unpaired</code>)</li>
-        <li><strong>power</strong> - Current power state (<code>on</code> / <code>off</code>)</li>
-        <li><strong>powerState</strong> - Detailed WebOS power state (e.g. <code>Active</code>, <code>Screen Off</code>, <code>Active Standby</code>)</li>
+        <li><strong>power</strong> - Current power state (<code>on</code> / <code>off</code>; also transitions to <code>off</code> during QuickStart+/Always Ready standby states such as <code>Active Standby</code> or <code>Suspend</code>)</li>
+        <li><strong>powerState</strong> - Detailed WebOS power state (e.g. <code>Active</code>, <code>Screen Off</code>, <code>Active Standby</code>, <code>Suspend</code>, <code>Standby</code>, <code>Shutting Down</code>, <code>Power Off</code>)</li>
         <li><strong>presence</strong> - Ping presence state (<code>present</code> / <code>absent</code>)</li>
         <li><strong>productName</strong> - WebOS platform/product name (e.g. <code>webOSTV 24</code>)</li>
         <li><strong>programMode</strong> - TV program mode flag reported by system info</li>
@@ -548,8 +548,8 @@ __END__
         <li><strong>modelName</strong> - Modellbezeichnung des Fernsehers</li>
         <li><strong>mute</strong> - Der aktuelle Stumm-Status (<code>on</code> =&gt; Stumm, <code>off</code> =&gt; Laut)</li>
         <li><strong>pairing</strong> - Der Status des Pairing (<code>paired</code> / <code>prompt</code> / <code>unpaired</code>)</li>
-        <li><strong>power</strong> - Aktueller Power-Status (<code>on</code> / <code>off</code>)</li>
-        <li><strong>powerState</strong> - Detaillierter WebOS-Power-Status (z.B. <code>Active</code>, <code>Screen Off</code>, <code>Active Standby</code>)</li>
+        <li><strong>power</strong> - Aktueller Power-Status (<code>on</code> / <code>off</code>; wechselt auch bei QuickStart+/Always-Ready-Standby wie <code>Active Standby</code> oder <code>Suspend</code> auf <code>off</code>)</li>
+        <li><strong>powerState</strong> - Detaillierter WebOS-Power-Status (z.B. <code>Active</code>, <code>Screen Off</code>, <code>Active Standby</code>, <code>Suspend</code>, <code>Standby</code>, <code>Shutting Down</code>, <code>Power Off</code>)</li>
         <li><strong>presence</strong> - Der aktuelle Ping-Status (<code>present</code> / <code>absent</code>)</li>
         <li><strong>productName</strong> - WebOS-Plattformname (z.B. <code>webOSTV 24</code>)</li>
         <li><strong>programMode</strong> - Gemeldeter Programm-Modus aus den Systeminformationen</li>
@@ -582,7 +582,7 @@ __END__
   ],
   "release_status": "stable",
   "license": "GPL_3",
-  "version": "v4.0.0",
+  "version": "v4.0.1",
   "author": [
     "Marko Oldenburg <fhemdevelopment@cooltux.net>"
   ],

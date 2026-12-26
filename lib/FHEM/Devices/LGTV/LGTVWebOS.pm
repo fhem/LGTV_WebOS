@@ -278,8 +278,22 @@ my @energySavingModes = qw(
   off min med max auto screen_off screen_on
 );
 
-my %knownPowerStates = map { $_ => 1 }
-  ( 'Active', 'Screen Off', 'Active Standby', 'Suspend', 'Screen Saver', );
+my %standbyPowerStates = map { $_ => 1 } (
+    'Active Standby',
+    'Suspend',
+    'Standby',
+    'Power Off',
+    'Power Off Ready',
+    'Deep Sleep',
+    'Shutting Down',
+);
+
+my %knownPowerStates = (
+    'Active'       => 1,
+    'Screen Off'   => 1,
+    'Screen Saver' => 1,
+    %standbyPowerStates,
+);
 
 my %simpleNoArgCommands = map { $_ => 1 } qw(
   volumeUp volumeDown
@@ -681,6 +695,20 @@ sub RunStatusQueries {
     return if ( !$hash->{CD} || $hash->{helper}{device}{registered} != 1 );
 
     PrunePendingRequests($hash);
+
+    if ( $hash->{helper}{device}{standby} && !$force ) {
+        if ( !$hash->{helper}{device}{unsupported}
+            { $lgCommands{getPowerState}->[0] } )
+        {
+            GetPowerState($hash);
+        }
+        else {
+            $hash->{helper}{awaitingResponseSince} = ::gettimeofday()
+              unless ( $hash->{helper}{awaitingResponseSince} );
+            Write( $hash, Hybi10Encode( q{}, 'ping', 1 ) );
+        }
+        return;
+    }
 
     my $interval = ::AttrVal( $name, 'interval', $DEFAULT_INTERVAL );
     $interval = $MIN_INTERVAL if ( $interval < $MIN_INTERVAL );
@@ -1880,6 +1908,7 @@ sub Open {
     $hash->{helper}{wsUpgraded}            = 0;
     $hash->{helper}{wsFrag}                = q{};
     $hash->{helper}{device}{registered}    = 0;
+    $hash->{helper}{device}{standby}       = 0;
     $hash->{helper}{device}{runsetcmd}     = 0;
     $hash->{helper}{device}{unsupported}   = {};
     $hash->{helper}{requests}              = {};
@@ -1943,6 +1972,7 @@ sub Close {
     $hash->{helper}{wsUpgraded}            = 0;
     $hash->{helper}{wsFrag}                = q{};
     $hash->{helper}{device}{registered}    = 0;
+    $hash->{helper}{device}{standby}       = 0;
     $hash->{helper}{device}{runsetcmd}     = 0;
     $hash->{helper}{requests}              = {};
     $hash->{helper}{subscriptions}         = {};
@@ -1950,8 +1980,10 @@ sub Close {
     $hash->{helper}{awaitingResponseSince} = 0;
 
     if ( !::IsDisabled($name) ) {
-        ::readingsSingleUpdate( $hash, 'state', 'off', 1 );
-        ::readingsSingleUpdate( $hash, 'power', 'off', 1 );
+        ::readingsBeginUpdate($hash);
+        ::readingsBulkUpdateIfChanged( $hash, 'state', 'off' );
+        ::readingsBulkUpdateIfChanged( $hash, 'power', 'off' );
+        ::readingsEndUpdate( $hash, 1 );
     }
 
     ::Log3( $name, 4, "LGTV_WebOS ($name) - Socket Disconnected" );
@@ -2085,7 +2117,12 @@ sub ProcessRead {
             my ( $headerBlock, $remaining ) = ( $1, $2 );
             $hash->{PARTIAL} = q{};
 
-            my $ok = ProcessHttpUpgrade( $hash, $headerBlock );
+            my $hasImmediateClose =
+              ( length($remaining) >= 2
+                  && ( unpack( 'C', $remaining ) & 0x0F ) == 0x8 ) ? 1 : 0;
+
+            my $ok =
+              ProcessHttpUpgrade( $hash, $headerBlock, $hasImmediateClose );
             return unless ($ok);
 
             $buffer = $remaining;
@@ -2177,9 +2214,7 @@ sub DecodeWebSocketFrames {
         }
 
         if ( $opcode == 0x8 ) {
-            ::Log3( $name, 4,
-                "LGTV_WebOS ($name) - received WebSocket CLOSE frame" );
-            Close($hash);
+            HandleWebSocketClose( $hash, $framePayload );
             return q{};
         }
 
@@ -2245,17 +2280,95 @@ sub CheckConnectTimeout {
     return;
 }
 
+sub UpdateSleepPowerState {
+    my ( $hash, $powerState ) = @_;
+
+    $hash->{helper}{device}{standby} = 1;
+
+    ::readingsBeginUpdate($hash);
+    ::readingsBulkUpdateIfChanged( $hash, 'powerState', $powerState );
+    ::readingsBulkUpdateIfChanged( $hash, 'screen',     'off' );
+    ::readingsEndUpdate( $hash, 1 );
+
+    return;
+}
+
+sub HandleWebSocketClose {
+    my ( $hash, $framePayload ) = @_;
+    my $name = $hash->{NAME};
+
+    my $closeCode;
+    my $reason = q{};
+
+    if ( defined($framePayload) && length($framePayload) >= 2 ) {
+        my $candidate = unpack( 'n', substr( $framePayload, 0, 2 ) );
+        if ( $candidate >= 1000 && $candidate <= 4999 ) {
+            $closeCode = $candidate;
+            $reason = EncodeReadingValue( substr( $framePayload, 2 ) ) // q{};
+        }
+        else {
+            $reason = EncodeReadingValue($framePayload) // q{};
+        }
+        $reason =~ s/[\r\n]+/ /xg;
+        $reason =~ s/\A\s+|\s+\z//xg;
+    }
+
+    my $codeDesc = defined($closeCode) ? $closeCode : 'none';
+
+    if ( $reason =~ /server[ ]shutting[ ]down/xi
+        || ( defined($closeCode) && $closeCode == 1001 ) )
+    {
+        ::Log3( $name, 4,
+"LGTV_WebOS ($name) - TV is shutting down WebSocket server (code: $codeDesc, reason: $reason)"
+        );
+        UpdateSleepPowerState( $hash, 'Shutting Down' );
+    }
+    elsif ( $reason =~ /try[ ]again[ ]later/xi
+        || ( defined($closeCode) && $closeCode == 1013 ) )
+    {
+        ::Log3( $name, 4,
+"LGTV_WebOS ($name) - TV WebSocket server unavailable / sleeping (code: $codeDesc, reason: $reason)"
+        );
+        UpdateSleepPowerState( $hash, 'Standby' );
+    }
+    else {
+        ::Log3( $name, 4,
+"LGTV_WebOS ($name) - received WebSocket CLOSE frame (code: $codeDesc, reason: $reason)"
+        );
+    }
+
+    Close($hash);
+
+    return;
+}
+
 sub ProcessHttpUpgrade {
-    my ( $hash, $response ) = @_;
+    my ( $hash, $response, $hasImmediateClose ) = @_;
     my $name = $hash->{NAME};
 
     ::RemoveInternalTimer( $hash,
         \&FHEM::Devices::LGTV::LGTVWebOS::CheckConnectTimeout );
 
     if ( $response !~ m{\AHTTP/1\.1[ ]101\b}xi ) {
-        ::Log3( $name, 3,
+        if ( $response =~ /server[ ]shutting[ ]down/xi ) {
+            ::Log3( $name, 4,
+"LGTV_WebOS ($name) - TV is shutting down WebSocket server during handshake"
+            );
+            UpdateSleepPowerState( $hash, 'Shutting Down' );
+        }
+        elsif ($response =~ /try[ ]again[ ]later/xi
+            || $response =~ m{\AHTTP/1\.1[ ]503\b}xi )
+        {
+            ::Log3( $name, 4,
+"LGTV_WebOS ($name) - TV WebSocket server unavailable during handshake (Try Again Later)"
+            );
+            UpdateSleepPowerState( $hash, 'Standby' );
+        }
+        else {
+            ::Log3( $name, 3,
 "LGTV_WebOS ($name) - ERROR: Unexpected handshake response: $response"
-        );
+            );
+        }
         Close($hash);
         return 0;
     }
@@ -2276,10 +2389,15 @@ sub ProcessHttpUpgrade {
 
     if ( $keyAccept eq $expectedResponse ) {
         $hash->{helper}{wsUpgraded} = 1;
+        if ($hasImmediateClose) {
+            ::Log3( $name, 4,
+"LGTV_WebOS ($name) - WS upgrade followed immediately by CLOSE frame"
+            );
+            return 1;
+        }
+
         ::Log3( $name, 3,
             "LGTV_WebOS ($name) - Successful WS connection to $hash->{HOST}" );
-        ::readingsSingleUpdate( $hash, 'state', 'on', 1 );
-        ::readingsSingleUpdate( $hash, 'power', 'on', 1 );
 
         Pairing($hash);
         ::Log3( $name, 4, "LGTV_WebOS ($name) - start pairing routine" );
@@ -2649,6 +2767,14 @@ sub WritePowerStateReadings {
 
     ::readingsBulkUpdateIfChanged( $hash, 'powerState', $newState );
 
+    if ( exists( $standbyPowerStates{$newState} ) ) {
+        $hash->{helper}{device}{standby} = 1;
+        ::readingsBulkUpdateIfChanged( $hash, 'screen', 'off' );
+        return;
+    }
+
+    $hash->{helper}{device}{standby} = 0;
+
     if ( $newState eq 'Screen Off' ) {
         ::readingsBulkUpdateIfChanged( $hash, 'screen', 'off' );
     }
@@ -2658,7 +2784,10 @@ sub WritePowerStateReadings {
 
     # Renew subscriptions and state after QuickStart+ standby -> Active wake-up
     if ( $newState eq 'Active' ) {
-        if ( $prevState ne q{} && $prevState ne 'Active' ) {
+        if (   $prevState ne q{}
+            && $prevState ne 'Active'
+            && $prevState ne 'Screen Saver' )
+        {
             ::Log3( $name, 3,
 "LGTV_WebOS ($name) - TV woke up ($prevState -> $newState), refreshing subscriptions"
             );
@@ -3140,8 +3269,9 @@ sub WriteReadings {
 
     WriteChannelReadings( $hash, $payload );
 
-    ::readingsBulkUpdateIfChanged( $hash, 'state', 'on' );
-    ::readingsBulkUpdateIfChanged( $hash, 'power', 'on' );
+    my $powerVal = $hash->{helper}{device}{standby} ? 'off' : 'on';
+    ::readingsBulkUpdateIfChanged( $hash, 'state', $powerVal );
+    ::readingsBulkUpdateIfChanged( $hash, 'power', $powerVal );
 
     ::readingsEndUpdate( $hash, 1 );
 
@@ -3152,7 +3282,9 @@ sub WriteChannelReadings {
     my ( $hash, $payload ) = @_;
     my $name = $hash->{NAME};
 
-    if ( ::ReadingsVal( $name, 'launchApp', 'none' ) ne 'TV' ) {
+    if ( $hash->{helper}{device}{standby}
+        || ::ReadingsVal( $name, 'launchApp', 'none' ) ne 'TV' )
+    {
         ClearChannelReadings($hash);
         return;
     }
